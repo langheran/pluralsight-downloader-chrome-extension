@@ -1,58 +1,77 @@
-flag = false
-filePath = ''
-let listenerInstance = undefined
+// downloadId -> { sendResponse, timer } for pending 'download-sync' requests
+const pendingSyncResponses = new Map()
 
-// It's already assumed, that when using this function, we're in sync. download
-// mode, which implies that no more than one download is present, thus no need to
-// to check for the finished download ID
-var onChangeFactory =
-	responseCb =>
-	({ state }) => {
-		if (state && state.current === 'complete' && state.previous === 'in_progress') {
-			chrome.downloads.onChanged.removeListener(listenerInstance)
-			responseCb({ actionStatus: 'File downloaded successfully' })
-		}
+// Safety net: never leave the content script waiting forever if the download
+// never reports completion (e.g. the service worker was restarted).
+const SYNC_RESPONSE_TIMEOUT = 5 * 60 * 1000
+
+const resolveSync = (downloadId, payload) => {
+	const entry = pendingSyncResponses.get(downloadId)
+	if (!entry) return
+	pendingSyncResponses.delete(downloadId)
+	clearTimeout(entry.timer)
+	try {
+		entry.sendResponse(payload)
+	} catch (e) {
+		// The message port may already be closed; nothing to do.
 	}
+}
+
+chrome.downloads.onChanged.addListener(function (delta) {
+	if (!delta.state || delta.state.current !== 'complete') return
+	resolveSync(delta.id, { actionStatus: 'File downloaded successfully' })
+})
 
 chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
 	if (request.action === 'download' || request.action === 'download-sync') {
-		filePath = request.filePath
+		const targetPath = request.filePath
 
-		flag = true
-		try {
-			chrome.downloads.download({
+		// The target path is passed straight to the download call: MV3 service
+		// workers can be suspended between events, so relying on a module-level
+		// variable plus onDeterminingFilename is not reliable.
+		chrome.downloads.download(
+			{
 				url: request.link,
-			})
+				filename: targetPath.replace(/\\/g, '/'),
+			},
+			function (downloadId) {
+				if (chrome.runtime.lastError || downloadId === undefined) {
+					sendResponse({ actionStatus: `Failed to download ${targetPath}` })
+					return
+				}
 
-			if (request.action === 'download-sync') {
-				listenerInstance = onChangeFactory(sendResponse)
-				chrome.downloads.onChanged.addListener(listenerInstance)
-				// This is used to send the response asynchronously,
-				// check: https://developer.chrome.com/extensions/messaging
-				return true
-			} else {
-				sendResponse({
-					actionStatus: `${filePath} DOWNLOADED!!!`,
-				})
+				if (request.action === 'download-sync') {
+					const timer = setTimeout(
+						() => resolveSync(downloadId, { actionStatus: 'Download still in progress' }),
+						SYNC_RESPONSE_TIMEOUT,
+					)
+					pendingSyncResponses.set(downloadId, { sendResponse, timer })
+				} else {
+					sendResponse({ actionStatus: `${targetPath} DOWNLOADED!!!` })
+				}
+			},
+		)
+
+		// Keep the message channel open for the asynchronous response.
+		return true
+	} else if (request.action === 'download-text') {
+		const targetPath = request.filePath.replace(/\\/g, '/')
+		const url = `data:audio/x-mpegurl;charset=utf-8,${encodeURIComponent(request.text)}`
+
+		chrome.downloads.download({ url: url, filename: targetPath }, function (downloadId) {
+			if (chrome.runtime.lastError || downloadId === undefined) {
+				sendResponse({ actionStatus: `Failed to download ${targetPath}` })
+				return
 			}
-		} catch (err) {
-			throw 'Exception at download url'
-			//alert('Error: ' + err.message);
-		}
+			sendResponse({ actionStatus: `${targetPath} DOWNLOADED!!!` })
+		})
+
+		return true
 	} else if (request.action === 'badge') {
-		chrome.browserAction.setBadgeBackgroundColor({
+		chrome.action.setBadgeBackgroundColor({
 			color: [122, 186, 122, 255],
 		})
-		chrome.browserAction.setBadgeText({ text: `${request.text}` })
-	}
-})
-
-chrome.downloads.onDeterminingFilename.addListener(function (item, suggest) {
-	if (flag) {
-		flag = false
-		suggest({
-			filename: filePath,
-		})
+		chrome.action.setBadgeText({ text: `${request.text}` })
 	}
 })
 
@@ -68,17 +87,4 @@ chrome.runtime.onInstalled.addListener(function () {
 	chrome.storage.sync.set({ btnDwnAll: false }, undefined)
 	chrome.storage.sync.set({ btnDwnCur: false }, undefined)
 	chrome.storage.sync.set({ AddedCourseCount: '0' }, undefined)
-
-	chrome.declarativeContent.onPageChanged.removeRules(undefined, function () {
-		chrome.declarativeContent.onPageChanged.addRules([
-			{
-				conditions: [
-					new chrome.declarativeContent.PageStateMatcher({
-						pageUrl: { hostContains: 'pluralsight.com' },
-					}),
-				],
-				actions: [new chrome.declarativeContent.ShowPageAction()],
-			},
-		])
-	})
 })

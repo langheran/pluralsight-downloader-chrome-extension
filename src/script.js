@@ -18,7 +18,23 @@ let DURATION_PERCENT = 10 // percent max 100
 // videoURL to get the actual video URL
 const viewclipURL = 'https://app.pluralsight.com/video/clips/v3/viewclip'
 const subsURL = 'https://app.pluralsight.com/transcript/api/v1/caption/webvtt'
-let courseURL = 'https://app.pluralsight.com/course-player/api/v1/table-of-contents/clip/';
+
+// Course table of contents API. The old `__NEXT_DATA__` blob and the REST
+// table-of-contents endpoints are gone; the current player uses GraphQL.
+const GRAPHQL_URL = 'https://app.pluralsight.com/ilx/course-builder/api/graphql'
+
+const COURSE_FIELDS = `
+	courseId
+	title
+	authors { id displayName slug }
+	modules {
+		moduleId
+		title
+		order
+		duration
+		clips { clipId title order duration version type }
+	}
+`
 
 // STATE variables
 let EXTENSION_ENABLED = false
@@ -111,9 +127,8 @@ const readAddedCourses = () => readSharedValue('AddedCourses')
 
 const readSecondaryLanguageCode = () => readSharedValue('secondaryLanguage')
 
-const readIsLeadingZeroAlways = async () => {
-	//fix: isAlwaysLeadingZero is a awaitable function
-	let isAlwaysLeadingZero = await readSharedValue('isAlwaysLeadingZero')
+const readIsLeadingZeroAlways = () => {
+	let isAlwaysLeadingZero = readSharedValue('isAlwaysLeadingZero')
 	if (isAlwaysLeadingZero === 'true') {
 		return true;
 	}
@@ -163,9 +178,86 @@ const removeInvalidCharacters = name => {
 	return clearedName
 }
 
-const getCurrentVideoId = () => {
-    const pathParts = location.pathname.split('/');
-    return pathParts[pathParts.length - 1];
+const getClipIdFromUrl = () => {
+	const fromQuery = new URLSearchParams(location.search).get('clipId')
+	if (fromQuery) return fromQuery
+
+	const pathMatch = location.pathname.match(/\/(?:clips|clip)\/([0-9a-z-]+)/i)
+	return pathMatch ? pathMatch[1] : null
+}
+
+const getCourseSlugFromUrl = () => {
+	const match = location.pathname.match(/\/(?:library\/courses|video-courses)\/(?!clips?\/)([^/]+)/)
+	return match ? match[1] : null
+}
+
+const getCurrentVideoId = () => getClipIdFromUrl()
+
+const graphqlRequest = async (query, variables) => {
+	const response = await fetch(GRAPHQL_URL, {
+		method: 'POST',
+		credentials: 'include',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ query, variables }),
+	})
+
+	if (!response.ok) {
+		throw new Error(`GraphQL request failed: HTTP ${response.status}`)
+	}
+
+	const json = await response.json()
+	if (json.errors && json.errors.length) {
+		throw new Error(json.errors[0].message || 'GraphQL request failed')
+	}
+
+	return json.data
+}
+
+// The player's GraphQL schema uses `modules[].clips[]`, while the rest of this
+// script works with the older `modules[].contentItems[]` shape.
+const normalizeCourseJSON = course => {
+	if (!course || !Array.isArray(course.modules)) {
+		throw new Error('Unexpected course data returned by Pluralsight')
+	}
+
+	return {
+		id: course.courseId,
+		title: course.title,
+		authors: course.authors || [],
+		modules: course.modules.map(module => ({
+			title: module.title,
+			contentItems: (module.clips || []).map(clip => ({
+				id: clip.clipId,
+				title: clip.title,
+				duration: clip.duration,
+				version: clip.version,
+			})),
+		})),
+	}
+}
+
+// The course player no longer embeds `window.__NEXT_DATA__`, so the table of
+// contents is requested from the same GraphQL API the player itself uses.
+const fetchCourseJSON = async () => {
+	const clipId = getClipIdFromUrl()
+	if (clipId) {
+		const data = await graphqlRequest(
+			`query VideoCourseByClipId($clipId: String!) { videoCourseByClipId(clipId: $clipId) { ${COURSE_FIELDS} } }`,
+			{ clipId },
+		)
+		if (data && data.videoCourseByClipId) return normalizeCourseJSON(data.videoCourseByClipId)
+	}
+
+	const courseSlug = getCourseSlugFromUrl()
+	if (courseSlug) {
+		const data = await graphqlRequest(
+			`query VideoCourseByCourseId($courseId: String!) { videoCourse(courseId: $courseId) { ${COURSE_FIELDS} } }`,
+			{ courseId: courseSlug },
+		)
+		if (data && data.videoCourse) return normalizeCourseJSON(data.videoCourse)
+	}
+
+	throw new Error('Could not fetch course information. Open a course page on app.pluralsight.com first.')
 }
 
 // ====================================================================
@@ -194,29 +286,34 @@ const getFileName = (videoIndex, videoName, bPadding = false) => {
 }
 
 const getVideoURL = async videoId => {
-	try {
-		const quality = await getQuality();
-		const response = await fetch(viewclipURL, {
-			method: 'POST',
-			headers: {
-				'Content-Type': 'application/json',
-				'x-team': 'video-services',
-			},
-			body: JSON.stringify({
-				clipId: videoId,
-				mediaType: EXTENSION,
-				quality: quality,
-				online: true,
-				boundedContext: 'course',
-				versionId: '',
-			}),
-		})
+	const quality = await getQuality()
+	const response = await fetch(viewclipURL, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			'x-team': 'video-services',
+		},
+		body: JSON.stringify({
+			clipId: videoId,
+			mediaType: EXTENSION,
+			quality: quality,
+			online: true,
+			boundedContext: 'course',
+			versionId: '',
+		}),
+	})
 
-		const json = await response.json()
-		return json.urls[0].url
-	} catch (error) {
-		return error
+	if (!response.ok) {
+		throw new Error(`viewclip failed for ${videoId}: HTTP ${response.status}`)
 	}
+
+	const json = await response.json()
+	const url = json?.urls?.[0]?.url
+	if (!url) {
+		throw new Error(`viewclip returned no URL for ${videoId}`)
+	}
+
+	return url
 }
 
 const getSubtitleURL = async (videoId, versionId, languageCode = 'en') => {
@@ -413,12 +510,19 @@ const downloadPlaylist = async courseJSON => {
 }
 
 const downloadPlaylistText = async (playlistText, path) => {
-	let playlistBlob = new Blob([playlistText], {
-		type: 'audio/x-mpegurl',
+	// MV3 service workers cannot use URL.createObjectURL, and a blob: URL created
+	// here is not reachable from the background worker, so the text is sent over
+	// and turned into a data: URL there.
+	await new Promise(resolve => {
+		chrome.runtime.sendMessage(
+			{
+				action: 'download-text',
+				text: playlistText,
+				filePath: path,
+			},
+			response => resolve(response),
+		)
 	})
-
-	var url = window.URL.createObjectURL(playlistBlob)
-	await downloadFile(url, path)
 }
 
 function removeDownloadItem(item) {
@@ -737,37 +841,14 @@ $(() => {
 			log('Downloading course ' + (cmdDownloadAll ? 'from the beginning' : 'from now on') + ' ...')
 			log('Fetching course information...')
 
-
-			// Fetch the current tab URL to extract courseId
-			let url = window.location.href;
-			let courseId = null;
-
-			// Extract courseId from the URL
-			let courseIdMatch;
-			console.log('url:', url);
-			if(url.includes('video-courses/clips')){
-				courseIdMatch = url.match(/(?<=clips\/)([a-z0-9-]+)/gm);
+			let courseJSON
+			try {
+				courseJSON = await fetchCourseJSON()
+			} catch (error) {
+				log(error.message, 'ERROR')
+				chrome.runtime.sendMessage({ Status: 'Error: course info not found' })
+				return
 			}
-			else{
-				courseIdMatch = url.match(/(?<=video-courses\/)([a-z0-9-]+)/gm);
-				courseURL = 'https://app.pluralsight.com/course-player/api/v1/table-of-contents/course/'
-			}
-
-
-			if (courseIdMatch && courseIdMatch.length > 0) {
-				courseId = courseIdMatch[0];
-			} else {
-				console.error('Could not extract courseId from URL');
-				return;
-			}
-
-			// const courseJSON = JSON.parse($(window.__NEXT_DATA__).text()).props.pageProps.tableOfContents
-
-
-			// Fetching course information using API call
-			let response = await fetch(courseURL + courseId);
-			let courseJSON = await response.json();
-
 
 			if (cmdAddCourse) {
 				log('Add Course')
